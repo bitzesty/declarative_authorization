@@ -4,6 +4,9 @@ require 'set'
 require 'forwardable'
 
 module Authorization
+  PERMISSION_CACHE_KEY = 'authorization_permission_cache'.freeze
+  PERMISSION_CACHE_ENABLED_KEY = 'authorization_permission_cache_enabled'.freeze
+
   # An exception raised if anything goes wrong in the Authorization realm
   class AuthorizationError < StandardError; end
   # NotAuthorized is raised if the current user is not allowed to perform
@@ -31,6 +34,59 @@ module Authorization
   # Controller-independent method for setting the current user.
   def self.current_user=(user)
     Thread.current['current_user'] = user
+  end
+
+  # Enables a request-local permission result cache for calls to Engine#permit?
+  # inside the block. The cache is thread-local and is always restored when the
+  # block exits.
+  def self.with_permission_cache
+    previous_enabled = Thread.current[PERMISSION_CACHE_ENABLED_KEY]
+    previous_cache = Thread.current[PERMISSION_CACHE_KEY]
+    already_enabled = permission_cache_enabled?
+
+    Thread.current[PERMISSION_CACHE_ENABLED_KEY] = true
+    Thread.current[PERMISSION_CACHE_KEY] = already_enabled ? (previous_cache || {}) : {}
+
+    yield
+  ensure
+    Thread.current[PERMISSION_CACHE_KEY] = previous_cache
+    Thread.current[PERMISSION_CACHE_ENABLED_KEY] = previous_enabled
+  end
+
+  def self.permission_cache_enabled?
+    Thread.current[PERMISSION_CACHE_ENABLED_KEY] == true
+  end
+
+  def self.permission_cache
+    Thread.current[PERMISSION_CACHE_KEY] if permission_cache_enabled?
+  end
+
+  def self.clear_permission_cache!
+    if permission_cache_enabled?
+      cache = Thread.current[PERMISSION_CACHE_KEY]
+      cache ? cache.clear : Thread.current[PERMISSION_CACHE_KEY] = {}
+    end
+    true
+  end
+
+  def self.clear_cache!
+    clear_permission_cache!
+  end
+
+  def self.permission_cache_record_key(record)
+    return nil if record.nil?
+
+    key = [record.class.name, record.object_id]
+    %i[id cache_version updated_at].each do |method|
+      next unless record.respond_to?(method)
+
+      begin
+        key << record.public_send(method)
+      rescue StandardError
+        key << nil
+      end
+    end
+    key.freeze
   end
 
   # For use in test cases only
@@ -85,10 +141,16 @@ module Authorization
       @reader = Reader::DSLReader.factory(reader || AUTH_DSL_FILES)
       @rev_priv_hierarchy ||= {}
       @rev_role_hierarchy ||= {}
+      @flattened_roles_cache = {}
+      @flattened_privileges_cache = {}
     end
 
     def initialize_copy(from) # :nodoc:
       @reader = from.reader.clone
+      @rev_priv_hierarchy = {}
+      @rev_role_hierarchy = {}
+      @flattened_roles_cache = {}
+      @flattened_privileges_cache = {}
     end
 
     # {[priv, ctx] => [priv, ...]}
@@ -141,71 +203,16 @@ module Authorization
     #   Defaults to true.
     #
     def permit!(privilege, options = {})
-      return true if Authorization.ignore_access_control
-      options = {
-        object: nil,
-        skip_attribute_test: false,
-        context: nil,
-        bang: true
-      }.merge(options)
-
-      # Make sure we're handling all privileges as symbols.
-      privilege = privilege.is_a?(Array) ?
-                  privilege.flatten.collect(&:to_sym) :
-                  privilege.to_sym
-
-      #
-      # If the object responds to :proxy_reflection, we're probably working with
-      # an association proxy.  Use 'new' to leverage ActiveRecord's builder
-      # functionality to obtain an object against which we can check permissions.
-      #
-      # Example: permit!( :edit, :object => user.posts )
-      #
-      if Authorization.is_a_association_proxy?(options[:object]) && options[:object].respond_to?(:new)
-        options[:object] = options[:object].where(nil).new
-      end
-
-      begin
-        options[:context] ||= options[:object] && (
-                options[:object].class.respond_to?(:decl_auth_context) ?
-                    options[:object].class.decl_auth_context :
-                    options[:object].class.name.tableize.to_sym
-        )
-      rescue StandardError
-        NoMethodError
-      end
-
-      user, roles, privileges = user_roles_privleges_from_options(privilege, options)
-
-      return true if roles.is_a?(Array) && !(roles & omnipotent_roles).empty?
-
-      # find a authorization rule that matches for at least one of the roles and
-      # at least one of the given privileges
-      attr_validator = AttributeValidator.new(self, user, options[:object], privilege, options[:context])
-      rules = matching_auth_rules(roles, privileges, options[:context])
-
-      # Test each rule in turn to see whether any one of them is satisfied.
-      rules.each do |rule|
-        return true if rule.validate?(attr_validator, options[:skip_attribute_test])
-      end
-
-      if options[:bang]
-        if rules.empty?
-          raise NotAuthorized, "No matching rules found for #{privilege} for User with id #{user.try(:id)} " \
-                               "(roles #{roles.inspect}, privileges #{privileges.inspect}, " \
-                               "context #{options[:context].inspect})."
-        else
-          raise AttributeAuthorizationError, "#{privilege} not allowed for User with id #{user.try(:id)} on #{(options[:object] || options[:context]).inspect}."
-        end
-      else
-        false
-      end
+      bang = options.key?(:bang) ? options[:bang] : true
+      permit_result(privilege, options, bang)
     end
 
     # Calls permit! but doesn't raise authorization errors. If no exception is
     # raised, permit? returns true and yields  to the optional block.
     def permit?(privilege, options = {}) # :yields:
-      if permit!(privilege, options.merge(bang: false))
+      permitted = cached_permit_result(privilege, options)
+
+      if permitted
         yield if block_given?
         true
       else
@@ -235,7 +242,7 @@ module Authorization
 
       permit!(privilege, skip_attribute_test: true, user: user, context: options[:context])
 
-      return [] if roles.is_a?(Array) && !(roles & omnipotent_roles).empty?
+      return [] if includes_omnipotent_role?(roles)
 
       attr_validator = AttributeValidator.new(self, user, nil, privilege, options[:context])
       matching_auth_rules(roles, privileges, options[:context]).collect do |rule|
@@ -280,7 +287,7 @@ module Authorization
 
     # Returns the role symbols and inherritted role symbols for the given user
     def roles_with_hierarchy_for(user)
-      flatten_roles(roles_for(user))
+      flatten_roles(roles_for(user)).dup
     end
 
     def self.development_reload?
@@ -319,23 +326,103 @@ module Authorization
         @object = object
         @privilege = privilege
         @context = context
+        @evaluated_value_blocks = {}
+        @permission_results = {}
       end
 
       def evaluate(value_block)
-        # TODO: cache?
-        instance_eval(&value_block)
+        @evaluated_value_blocks.fetch(value_block) do
+          @evaluated_value_blocks[value_block] = instance_eval(&value_block)
+        end
+      end
+
+      def permitted_to?(privilege, object)
+        key = [
+          privilege.is_a?(Array) ? privilege.flatten.collect(&:to_sym) : privilege.to_sym,
+          object && object.object_id
+        ].freeze
+
+        @permission_results.fetch(key) do
+          @permission_results[key] = engine.permit?(privilege, object: object, user: user)
+        end
       end
     end
 
     private
 
+    def permit_result(privilege, options, bang)
+      return true if Authorization.ignore_access_control
+
+      object = options.key?(:object) ? options[:object] : nil
+      skip_attribute_test = options.key?(:skip_attribute_test) ? options[:skip_attribute_test] : false
+      context = options.key?(:context) ? options[:context] : nil
+      user_option = options[:user]
+      user_roles_option = options[:user_roles]
+
+      # Make sure we're handling all privileges as symbols.
+      privilege = privilege.is_a?(Array) ?
+                  privilege.flatten.collect(&:to_sym) :
+                  privilege.to_sym
+
+      #
+      # If the object responds to :proxy_reflection, we're probably working with
+      # an association proxy.  Use 'new' to leverage ActiveRecord's builder
+      # functionality to obtain an object against which we can check permissions.
+      #
+      # Example: permit!( :edit, :object => user.posts )
+      #
+      if Authorization.is_a_association_proxy?(object) && object.respond_to?(:new)
+        object = object.where(nil).new
+      end
+
+      begin
+        context ||= object && (
+                object.class.respond_to?(:decl_auth_context) ?
+                    object.class.decl_auth_context :
+                    object.class.name.tableize.to_sym
+        )
+      rescue StandardError
+        NoMethodError
+      end
+
+      user, roles, privileges = user_roles_privleges(privilege, user_option, user_roles_option, context)
+
+      return true if includes_omnipotent_role?(roles)
+
+      # Find an authorization rule that matches at least one role and privilege.
+      rules = matching_auth_rules(roles, privileges, context)
+
+      if skip_attribute_test
+        return true unless rules.empty?
+      else
+        attr_validator = nil
+        rules.each do |rule|
+          return true if rule.unconditional?
+
+          attr_validator ||= AttributeValidator.new(self, user, object, privilege, context)
+          return true if rule.validate?(attr_validator)
+        end
+      end
+
+      if bang
+        if rules.empty?
+          raise NotAuthorized, "No matching rules found for #{privilege} for User with id #{user.try(:id)} " \
+                               "(roles #{roles.inspect}, privileges #{privileges.inspect}, " \
+                               "context #{context.inspect})."
+        else
+          raise AttributeAuthorizationError, "#{privilege} not allowed for User with id #{user.try(:id)} on #{(object || context).inspect}."
+        end
+      else
+        false
+      end
+    end
+
     def user_roles_privleges_from_options(privilege, options)
-      options = {
-        user: nil,
-        context: nil,
-        user_roles: nil
-      }.merge(options)
-      user = options[:user] || Authorization.current_user
+      user_roles_privleges(privilege, options[:user], options[:user_roles], options[:context])
+    end
+
+    def user_roles_privleges(privilege, user, user_roles, context)
+      user ||= Authorization.current_user
       privileges = privilege.is_a?(Array) ? privilege : [privilege]
 
       unless user
@@ -343,13 +430,18 @@ module Authorization
                                        'set through Authorization.current_user'
       end
 
-      roles = options[:user_roles] || flatten_roles(roles_for(user))
-      privileges = flatten_privileges privileges, options[:context]
+      roles = user_roles || flatten_roles(roles_for(user))
+      privileges = flatten_privileges privileges, context
       [user, roles, privileges]
     end
 
+    def includes_omnipotent_role?(roles)
+      roles.is_a?(Array) && roles.any? { |role| omnipotent_roles.include?(role) }
+    end
+
     def flatten_roles(roles, flattened_roles = Set.new)
-      # TODO: caching?
+      return cached_flattened_roles(roles) if flattened_roles.empty?
+
       roles.reject { |role| flattened_roles.include?(role) }.each do |role|
         flattened_roles << role
         flatten_roles(role_hierarchy[role], flattened_roles) if role_hierarchy[role]
@@ -359,8 +451,9 @@ module Authorization
 
     # Returns the privilege hierarchy flattened for given privileges in context.
     def flatten_privileges(privileges, context = nil, flattened_privileges = Set.new)
-      # TODO: caching?
       raise AuthorizationUsageError, 'No context given or inferable from object' unless context
+      return cached_flattened_privileges(privileges, context) if flattened_privileges.empty?
+
       privileges.reject { |priv| flattened_privileges.include?(priv) }.each do |priv|
         flattened_privileges << priv
         flatten_privileges(rev_priv_hierarchy[[priv, nil]], context, flattened_privileges) if rev_priv_hierarchy[[priv, nil]]
@@ -369,15 +462,112 @@ module Authorization
       flattened_privileges.to_a
     end
 
+    def cached_flattened_roles(roles)
+      key = cache_key_part(Array(roles))
+      @flattened_roles_cache[key] ||= begin
+        flattened_roles = Set.new
+        Array(roles).reject { |role| flattened_roles.include?(role) }.each do |role|
+          flattened_roles << role
+          flatten_roles(role_hierarchy[role], flattened_roles) if role_hierarchy[role]
+        end
+        flattened_roles.to_a.freeze
+      end
+    end
+
+    def cached_flattened_privileges(privileges, context)
+      key = [context, cache_key_part(Array(privileges))].freeze
+      @flattened_privileges_cache[key] ||= begin
+        flattened_privileges = Set.new
+        Array(privileges).reject { |priv| flattened_privileges.include?(priv) }.each do |priv|
+          flattened_privileges << priv
+          flatten_privileges(rev_priv_hierarchy[[priv, nil]], context, flattened_privileges) if rev_priv_hierarchy[[priv, nil]]
+          flatten_privileges(rev_priv_hierarchy[[priv, context]], context, flattened_privileges) if rev_priv_hierarchy[[priv, context]]
+        end
+        flattened_privileges.to_a.freeze
+      end
+    end
+
     def matching_auth_rules(roles, privileges, context)
-      auth_rules.matching(roles, privileges, context)
+      auth_rules.matching_rules(roles, privileges, context)
+    end
+
+    def cached_permit_result(privilege, options)
+      return permit_result(privilege, options, false) unless Authorization.permission_cache_enabled?
+      return permit_result(privilege, options, false) if Authorization.ignore_access_control
+
+      cache = Authorization.permission_cache
+      key = permission_cache_key(privilege, options)
+      return cache[key] if cache.key?(key)
+
+      cache[key] = permit_result(privilege, options, false)
+    end
+
+    def permission_cache_key(privilege, options)
+      [
+        object_id,
+        normalized_permission_cache_privilege(privilege),
+        options[:context],
+        !!options[:skip_attribute_test],
+        permission_cache_user_key(options),
+        Authorization.permission_cache_record_key(options[:object])
+      ].freeze
+    end
+
+    def permission_cache_user_key(options)
+      user = options[:user] || Authorization.current_user
+      roles = options.key?(:user_roles) ? options[:user_roles] : begin
+        if user.respond_to?(:role_symbols)
+          user.role_symbols
+        elsif user.respond_to?(:roles)
+          user.roles
+        else
+          []
+        end
+      end
+
+      [
+        Authorization.permission_cache_record_key(user),
+        permission_cache_roles_key(roles)
+      ].freeze
+    end
+
+    def permission_cache_roles_key(roles)
+      roles = Array(roles)
+      case roles.length
+      when 0
+        nil
+      when 1
+        role = roles.first
+        role.respond_to?(:to_sym) ? role.to_sym : role
+      else
+        roles.map { |role| role.respond_to?(:to_sym) ? role.to_sym : role }.sort_by(&:inspect).freeze
+      end
+    end
+
+    def normalized_permission_cache_privilege(privilege)
+      if privilege.is_a?(Array)
+        privilege.flatten.collect(&:to_sym)
+      else
+        privilege.to_sym
+      end
+    end
+
+    def cache_key_part(values)
+      case values.length
+      when 0
+        nil
+      when 1
+        values.first
+      else
+        values.dup.freeze
+      end
     end
   end
 
   class AuthorizationRuleSet
     include Enumerable
     extend Forwardable
-    def_delegators :@rules, :each, :length, :[]
+    def_delegators :@rules, :length, :[]
 
     def initialize(rules = [])
       @rules = rules.clone
@@ -390,12 +580,100 @@ module Authorization
     end
 
     def matching(roles, privileges, context)
+      matching_rules(roles, privileges, context).dup
+    end
+
+    def matching_rules(roles, privileges, context)
       roles = [roles] unless roles.is_a?(Array)
-      rules = cached_auth_rules[context] || []
-      rules.select do |rule|
-        rule.matches? roles, privileges, context
+      privileges = [privileges] unless privileges.is_a?(Array)
+      key = matching_cache_key(roles, privileges, context)
+
+      cached_matching_rules.fetch(key) do
+        cached_matching_rules[key] = find_matching_rules(roles, privileges, context).freeze
       end
     end
+
+    private
+
+    def reset!
+      @cached_auth_rules = nil
+      @cached_auth_rule_positions = nil
+      @cached_matching_rules = nil
+    end
+
+    def cached_matching_rules
+      @cached_matching_rules ||= {}
+    end
+
+    def matching_cache_key(roles, privileges, context)
+      [
+        context,
+        matching_cache_key_part(roles),
+        matching_cache_key_part(privileges)
+      ].freeze
+    end
+
+    def matching_cache_key_part(values)
+      case values.length
+      when 0
+        nil
+      when 1
+        values.first
+      else
+        values.dup.freeze
+      end
+    end
+
+    def find_matching_rules(roles, privileges, context)
+      rules_by_role = cached_auth_rules[context]
+      return [] unless rules_by_role
+
+      rules = []
+      seen = {}
+      roles.each do |role|
+        rules_by_privilege = rules_by_role[role]
+        next unless rules_by_privilege
+
+        privileges.each do |privilege|
+          rules_by_privilege.fetch(privilege, []).each do |rule|
+            next if seen[rule]
+
+            seen[rule] = true
+            rules << rule
+          end
+        end
+      end
+
+      if rules.length > 1
+        rule_positions = cached_auth_rule_positions
+        rules.sort_by! { |rule| rule_positions[rule] }
+      end
+      rules
+    end
+
+    def cached_auth_rules
+      return @cached_auth_rules if @cached_auth_rules
+      @cached_auth_rules = {}
+      @cached_auth_rule_positions = {}
+      @rules.each_with_index do |rule, index|
+        @cached_auth_rule_positions[rule] = index
+        rule.contexts.each do |context|
+          rules_by_role = (@cached_auth_rules[context] ||= {})
+          rules_by_privilege = (rules_by_role[rule.role] ||= {})
+          rule.privileges.each do |privilege|
+            (rules_by_privilege[privilege] ||= []) << rule
+          end
+        end
+      end
+      @cached_auth_rules
+    end
+
+    def cached_auth_rule_positions
+      cached_auth_rules unless @cached_auth_rule_positions
+      @cached_auth_rule_positions
+    end
+
+    public
 
     def delete(rule)
       @rules.delete rule
@@ -410,24 +688,6 @@ module Authorization
     def each(&block)
       @rules.each(&block)
     end
-
-    private
-
-    def reset!
-      @cached_auth_rules = nil
-    end
-
-    def cached_auth_rules
-      return @cached_auth_rules if @cached_auth_rules
-      @cached_auth_rules = {}
-      @rules.each do |rule|
-        rule.contexts.each do |context|
-          @cached_auth_rules[context] ||= []
-          @cached_auth_rules[context] << rule
-        end
-      end
-      @cached_auth_rules
-    end
   end
 
   class AuthorizationRule
@@ -441,6 +701,7 @@ module Authorization
       @contexts = Set.new((contexts && !contexts.is_a?(Array) ? [contexts] : contexts))
       @join_operator = join_operator
       @attributes = []
+      @conditional = false
       @source_file = options[:source_file]
       @source_line = options[:source_line]
     end
@@ -457,6 +718,15 @@ module Authorization
 
     def append_attribute(attribute)
       @attributes << attribute
+      @conditional = true
+    end
+
+    def conditional?
+      @conditional
+    end
+
+    def unconditional?
+      !@conditional
     end
 
     def matches?(roles, privs, context = nil)
@@ -466,14 +736,19 @@ module Authorization
     end
 
     def validate?(attr_validator, skip_attribute = false)
-      skip_attribute || @attributes.empty? ||
-        @attributes.send(@join_operator == :and ? :all? : :any?) do |attr|
-          begin
-            attr.validate?(attr_validator)
-          rescue NilAttributeValueError
-            nil # Bumping up against a nil attribute value flunks the rule.
-          end
+      return true if skip_attribute || unconditional?
+
+      if @join_operator == :and
+        @attributes.each do |attr|
+          return false unless attribute_valid?(attr, attr_validator)
         end
+        true
+      else
+        @attributes.each do |attr|
+          return true if attribute_valid?(attr, attr_validator)
+        end
+        false
+      end
     end
 
     def obligations(attr_validator)
@@ -512,6 +787,14 @@ module Authorization
 
     def to_long_s
       attributes.collect(&:to_long_s) * '; '
+    end
+
+    private
+
+    def attribute_valid?(attr, attr_validator)
+      attr.validate?(attr_validator)
+    rescue NilAttributeValueError
+      nil # Bumping up against a nil attribute value flunks the rule.
     end
   end
 
@@ -701,10 +984,10 @@ module Authorization
           raise NilAttributeValueError, "Attribute #{hash_or_attr.inspect} is nil in #{object.inspect}."
         when Enumerable
           attr_value.any? do |inner_value|
-            attr_validator.engine.permit? @privilege, object: inner_value, user: attr_validator.user
+            attr_validator.permitted_to?(@privilege, inner_value)
           end
         else
-          attr_validator.engine.permit? @privilege, object: attr_value, user: attr_validator.user
+          attr_validator.permitted_to?(@privilege, attr_value)
         end
       when Hash
         hash_or_attr.all? do |attr, sub_hash|
@@ -720,7 +1003,7 @@ module Authorization
           end
         end
       when NilClass
-        attr_validator.engine.permit? @privilege, object: object, user: attr_validator.user
+        attr_validator.permitted_to?(@privilege, object)
       else
         raise AuthorizationError, "Wrong conditions hash format: #{hash_or_attr.inspect}"
       end

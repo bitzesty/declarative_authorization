@@ -41,7 +41,7 @@ module Authorization
     # context.
     #
     def permitted_to?(privilege, object_or_sym = nil, options = {})
-      if authorization_engine.permit!(privilege, options_for_permit(object_or_sym, options, false))
+      if authorization_engine.permit?(privilege, options_for_permit(object_or_sym, options, false))
         yield if block_given?
         true
       else
@@ -100,6 +100,12 @@ module Authorization
     end
 
     protected
+
+    def with_authorization_permission_cache
+      Authorization.with_permission_cache do
+        yield
+      end
+    end
 
     def filter_access_filter # :nodoc:
       permissions = self.class.all_filter_access_permissions
@@ -294,6 +300,10 @@ module Authorization
       #     filter_access_to :show, :attribute_check => true,
       #                      :load_method => lambda { User.find(params[:id]) }
       #
+
+      def cache_permission_checks
+        around_action :with_authorization_permission_cache
+      end
 
       def filter_access_to(*args, &filter_block)
         options = args.last.is_a?(Hash) ? args.pop : {}

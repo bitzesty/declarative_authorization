@@ -69,6 +69,434 @@ class AuthorizationTest < Test::Unit::TestCase
     assert  engine.permit?(:test, context: :permissions_5, user: MockUser.new(:test_role))
   end
 
+  def test_matching_auth_rules_preserves_definition_order
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => :first
+          has_permission_on :permissions, :to => :second
+        end
+      end
+    )
+    engine = Authorization::Engine.new(reader)
+
+    rules = engine.auth_rules.matching([:test_role], [:second, :first], :permissions)
+
+    assert_equal [[:first], [:second]], rules.collect { |rule| rule.privileges.to_a }
+  end
+
+  def test_matching_auth_rules_deduplicates_multi_privilege_rules
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => [:first, :second]
+        end
+      end
+    )
+    engine = Authorization::Engine.new(reader)
+
+    rules = engine.auth_rules.matching([:test_role], [:first, :second], :permissions)
+
+    assert_equal 1, rules.length
+  end
+
+  def test_matching_auth_rules_rebuilds_index_after_mutation
+    rule_set = Authorization::AuthorizationRuleSet.new
+    rule = Authorization::AuthorizationRule.new(:test_role, [:read], :posts)
+
+    rule_set << rule
+    assert_equal [rule], rule_set.matching([:test_role], [:read], :posts)
+
+    rule_set.delete(rule)
+    assert_equal [], rule_set.matching([:test_role], [:read], :posts)
+  end
+
+  def test_matching_auth_rules_reuses_cached_internal_results
+    rule_set = Authorization::AuthorizationRuleSet.new
+    rule = Authorization::AuthorizationRule.new(:test_role, [:read], :posts)
+    rule_set << rule
+
+    first = rule_set.matching_rules([:test_role], [:read], :posts)
+    second = rule_set.matching_rules([:test_role], [:read], :posts)
+
+    assert_same first, second
+    assert first.frozen?
+  end
+
+  def test_matching_auth_rules_public_result_mutation_does_not_corrupt_cache
+    rule_set = Authorization::AuthorizationRuleSet.new
+    rule = Authorization::AuthorizationRule.new(:test_role, [:read], :posts)
+    rule_set << rule
+
+    first = rule_set.matching([:test_role], [:read], :posts)
+    first.clear
+
+    assert_equal [rule], rule_set.matching([:test_role], [:read], :posts)
+  end
+
+  def test_authorization_rule_tracks_conditional_metadata
+    rule = Authorization::AuthorizationRule.new(:test_role, [:read], :posts)
+
+    assert rule.unconditional?
+    assert !rule.conditional?
+
+    rule.append_attribute Authorization::Attribute.new(id: [:is, 1])
+
+    assert rule.conditional?
+    assert !rule.unconditional?
+  end
+
+  def test_unconditional_rule_fast_path_preserves_rule_order_errors
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => :test do
+            if_attribute :missing_attr => is { 1 }
+          end
+          has_permission_on :permissions, :to => :test
+        end
+      end
+    )
+    engine = Authorization::Engine.new(reader)
+
+    assert_raises Authorization::AuthorizationUsageError do
+      engine.permit?(:test, context: :permissions,
+                            user: MockUser.new(:test_role),
+                            object: MockDataObject.new)
+    end
+  end
+
+  def test_unconditional_rule_fast_path_skips_later_conditional_rules
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => :test
+          has_permission_on :permissions, :to => :test do
+            if_attribute :missing_attr => is { 1 }
+          end
+        end
+      end
+    )
+    engine = Authorization::Engine.new(reader)
+
+    assert engine.permit?(:test, context: :permissions,
+                                 user: MockUser.new(:test_role),
+                                 object: MockDataObject.new)
+  end
+
+  def test_attribute_validator_caches_value_blocks_within_a_check
+    evaluations = 0
+    value_block = proc do
+      evaluations += 1
+      user.test_attr
+    end
+    attribute = Authorization::Attribute.new(
+      first_attr: [:is, value_block],
+      second_attr: [:is, value_block]
+    )
+    validator = Authorization::Engine::AttributeValidator.new(
+      nil,
+      MockUser.new(:test_role, test_attr: 1),
+      MockDataObject.new(first_attr: 1, second_attr: 1),
+      :test,
+      :permissions
+    )
+
+    assert attribute.validate?(validator)
+    assert_equal 1, evaluations
+  end
+
+  def test_permission_cache_is_disabled_by_default
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(test_attr: 1)
+
+    assert engine.permit?(:test, context: :permissions, user: user, object: object)
+    object.instance_variable_set(:@test_attr, 2)
+
+    assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+  end
+
+  def test_permission_cache_can_be_cleared_after_mutation
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(test_attr: 1)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+      object.instance_variable_set(:@test_attr, 2)
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+
+      Authorization.clear_permission_cache!
+
+      assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+    end
+  end
+
+  def test_clear_cache_alias_clears_permission_cache
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(test_attr: 1)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+      object.instance_variable_set(:@test_attr, 2)
+
+      Authorization.clear_cache!
+
+      assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+    end
+  end
+
+  def test_permission_cache_is_cleared_after_block
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(test_attr: 1)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+      object.instance_variable_set(:@test_attr, 2)
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+    end
+
+    assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+  end
+
+  def test_permission_cache_does_not_affect_permit_bang
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(test_attr: 1)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+      object.instance_variable_set(:@test_attr, 2)
+
+      assert_raises Authorization::AttributeAuthorizationError do
+        engine.permit!(:test, context: :permissions, user: user, object: object)
+      end
+    end
+  end
+
+  def test_permit_bang_false_returns_false_without_raising
+    engine = engine_for_cache_tests
+
+    assert_equal false,
+                 engine.permit!(:missing, context: :permissions,
+                                           user: MockUser.new(:test_role),
+                                           bang: false)
+  end
+
+  def test_permit_predicate_does_not_raise_when_bang_true_is_passed
+    engine = engine_for_cache_tests
+
+    assert_equal false,
+                 engine.permit?(:missing, context: :permissions,
+                                           user: MockUser.new(:test_role),
+                                           bang: true)
+  end
+
+  def test_permission_cache_key_includes_object_identity
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    allowed_object = MockDataObject.new(test_attr: 1)
+    denied_object = MockDataObject.new(test_attr: 2)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: allowed_object)
+      assert !engine.permit?(:test, context: :permissions, user: user, object: denied_object)
+    end
+  end
+
+  def test_permission_cache_key_tracks_object_cache_version_changes
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(id: 1, cache_version: 1, test_attr: 1)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+      object.instance_variable_set(:@test_attr, 2)
+      object.instance_variable_set(:@cache_version, 2)
+
+      assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+    end
+  end
+
+  def test_permission_cache_key_tracks_object_updated_at_changes
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(id: 1, updated_at: Time.at(1), test_attr: 1)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+      object.instance_variable_set(:@test_attr, 2)
+      object.instance_variable_set(:@updated_at, Time.at(2))
+
+      assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+    end
+  end
+
+  def test_permission_cache_key_tracks_user_cache_version_changes
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, id: 1, cache_version: 1, test_attr: 1)
+    object = MockDataObject.new(test_attr: 1)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+      user.instance_variable_set(:@test_attr, 2)
+      user.instance_variable_set(:@cache_version, 2)
+
+      assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+    end
+  end
+
+  def test_permission_cache_key_includes_skip_attribute_test
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(test_attr: 2)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user,
+                                   object: object, skip_attribute_test: true)
+      assert !engine.permit?(:test, context: :permissions, user: user,
+                                    object: object)
+    end
+  end
+
+  def test_permission_cache_key_includes_engine_identity
+    allowed_reader = Authorization::Reader::DSLReader.new
+    allowed_reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => :test
+        end
+      end
+    )
+    denied_reader = Authorization::Reader::DSLReader.new
+    denied_reader.parse %(authorization do; end)
+    allowed_engine = Authorization::Engine.new(allowed_reader)
+    denied_engine = Authorization::Engine.new(denied_reader)
+    user = MockUser.new(:test_role)
+
+    Authorization.with_permission_cache do
+      assert allowed_engine.permit?(:test, context: :permissions, user: user)
+      assert !denied_engine.permit?(:test, context: :permissions, user: user)
+    end
+  end
+
+  def test_permission_cache_key_includes_user_roles
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => :test
+        end
+      end
+    )
+    engine = Authorization::Engine.new(reader)
+    user = MockUser.new
+
+    Authorization.with_permission_cache do
+      assert !engine.permit?(:test, context: :permissions, user: user)
+      user.role_symbols << :test_role
+      assert engine.permit?(:test, context: :permissions, user: user)
+    end
+  end
+
+  def test_permission_cache_key_tracks_current_user_changes
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => :test
+        end
+      end
+    )
+    engine = Authorization::Engine.new(reader)
+
+    Authorization.with_permission_cache do
+      Authorization.current_user = MockUser.new(:test_role)
+      assert engine.permit?(:test, context: :permissions)
+
+      Authorization.current_user = MockUser.new(:other_role)
+      assert !engine.permit?(:test, context: :permissions)
+    end
+  ensure
+    Authorization.current_user = nil
+  end
+
+  def test_permission_cache_does_not_store_ignore_access_control_results
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(test_attr: 2)
+
+    Authorization.with_permission_cache do
+      assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+
+      Authorization.ignore_access_control(true)
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+
+      Authorization.ignore_access_control(false)
+      assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+    end
+  ensure
+    Authorization.ignore_access_control(false)
+  end
+
+  def test_permission_cache_is_restored_after_exception
+    assert_raises RuntimeError do
+      Authorization.with_permission_cache do
+        assert Authorization.permission_cache_enabled?
+        raise 'cache block failed'
+      end
+    end
+
+    assert !Authorization.permission_cache_enabled?
+    assert_nil Authorization.permission_cache
+  end
+
+  def test_permission_cache_does_not_leak_across_threads
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(test_attr: 1)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+      object.instance_variable_set(:@test_attr, 2)
+
+      other_thread_result = Thread.new do
+        Authorization.with_permission_cache do
+          engine.permit?(:test, context: :permissions, user: user, object: object)
+        end
+      end.value
+
+      assert !other_thread_result
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+    end
+  end
+
+  def test_nested_permission_cache_blocks_share_clear_state
+    engine = engine_for_cache_tests
+    user = MockUser.new(:test_role, test_attr: 1)
+    object = MockDataObject.new(test_attr: 1)
+
+    Authorization.with_permission_cache do
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+      object.instance_variable_set(:@test_attr, 2)
+      assert engine.permit?(:test, context: :permissions, user: user, object: object)
+
+      Authorization.with_permission_cache do
+        Authorization.clear_permission_cache!
+        assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+      end
+
+      assert !engine.permit?(:test, context: :permissions, user: user, object: object)
+    end
+  end
+
   def test_permit_with_frozen_roles
     reader = Authorization::Reader::DSLReader.new
     reader.parse %(
@@ -85,6 +513,27 @@ class AuthorizationTest < Test::Unit::TestCase
     roles = [:other_role].freeze
     assert engine.permit?(:test, context: :permissions,
                                  user: MockUser.new(role_symbols: roles))
+  end
+
+  def test_roles_with_hierarchy_returns_copy_of_cached_roles
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :other_role do
+          includes :test_role
+        end
+        role :test_role do
+          has_permission_on :permissions, :to => :test
+        end
+      end
+    )
+    engine = Authorization::Engine.new(reader)
+    user = MockUser.new(:other_role)
+
+    roles = engine.roles_with_hierarchy_for(user)
+    roles.clear
+
+    assert_equal [:other_role, :test_role], engine.roles_with_hierarchy_for(user)
   end
 
   def test_obligations_without_conditions
@@ -798,6 +1247,19 @@ class AuthorizationTest < Test::Unit::TestCase
       'Permission'
     end
   end
+
+  class CountingPermissionMock < PermissionMock
+    class << self
+      attr_accessor :test_attr_reads
+    end
+    self.test_attr_reads = 0
+
+    def test_attr
+      self.class.test_attr_reads += 1
+      @test_attr
+    end
+  end
+
   def test_attribute_with_permissions
     reader = Authorization::Reader::DSLReader.new
     reader.parse %(
@@ -822,6 +1284,56 @@ class AuthorizationTest < Test::Unit::TestCase
     assert !engine.permit?(:test, context: :permission_children,
                                   user: MockUser.new(:test_role),
                                   object: MockDataObject.new(permission: perm_data_attr_2))
+  end
+
+  def test_attribute_with_permission_reuses_nested_check_within_validator
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => :test do
+            if_attribute :test_attr => 1
+          end
+          has_permission_on :permission_children, :to => :test, :join_by => :and do
+            if_permitted_to :test, :permission
+            if_permitted_to :test, :permission
+          end
+        end
+      end
+    )
+    engine = Authorization::Engine.new(reader)
+    permission = CountingPermissionMock.new(test_attr: 1)
+    CountingPermissionMock.test_attr_reads = 0
+
+    assert engine.permit?(:test, context: :permission_children,
+                                 user: MockUser.new(:test_role),
+                                 object: MockDataObject.new(permission: permission))
+    assert_equal 1, CountingPermissionMock.test_attr_reads
+  end
+
+  def test_attribute_with_permission_reuses_denied_nested_check_within_validator
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => :test do
+            if_attribute :test_attr => 1
+          end
+          has_permission_on :permission_children, :to => :test, :join_by => :or do
+            if_permitted_to :test, :permission
+            if_permitted_to :test, :permission
+          end
+        end
+      end
+    )
+    engine = Authorization::Engine.new(reader)
+    permission = CountingPermissionMock.new(test_attr: 2)
+    CountingPermissionMock.test_attr_reads = 0
+
+    assert !engine.permit?(:test, context: :permission_children,
+                                  user: MockUser.new(:test_role),
+                                  object: MockDataObject.new(permission: permission))
+    assert_equal 1, CountingPermissionMock.test_attr_reads
   end
 
   def test_attribute_with_has_many_permissions
@@ -1110,5 +1622,21 @@ class AuthorizationTest < Test::Unit::TestCase
                  cloned_engine.auth_rules.first.contexts.object_id
     refute_equal engine.auth_rules.first.attributes.first.send(:instance_variable_get, :@conditions_hash)[:attr].object_id,
                  cloned_engine.auth_rules.first.attributes.first.send(:instance_variable_get, :@conditions_hash)[:attr].object_id
+  end
+
+  private
+
+  def engine_for_cache_tests
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :permissions, :to => :test do
+            if_attribute :test_attr => is { user.test_attr }
+          end
+        end
+      end
+    )
+    Authorization::Engine.new(reader)
   end
 end
