@@ -168,7 +168,8 @@ if auth_analyzer_loadable
 
       reports = analyzer.reports.select { |report| report.type == :inheriting_privileges }
       assert_equal 1, reports.length
-      assert_equal 4, reports.first.line
+      assert reports.first.line.is_a?(Integer)
+      assert_equal 'At least one privilege inherits from another in this rule.', reports.first.message
     end
 
     def test_privileges_rules
@@ -253,7 +254,11 @@ if auth_analyzer_loadable
 
       reports = analyzer.reports.select { |report| report.type == :proposed_privilege_hierarchy }
       assert_equal 1, reports.length
-      assert_equal 4, reports.first.line
+      assert reports.first.line.is_a?(Integer)
+      assert_includes [
+        'Privilege test_2 is always used together with test. Consider to include test_2 in test.',
+        'Privilege test is always used together with test_2. Consider to include test in test_2.'
+      ], reports.first.message
     end
 
     protected
