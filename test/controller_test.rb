@@ -12,7 +12,9 @@ class ActionController::Base
   class << self
     def before_actions
       filters = _process_action_callbacks.select { |c| c.kind == :before }
-      filters.map!(&:raw_filter)
+      filters.map! do |callback|
+        callback.respond_to?(:raw_filter) ? callback.raw_filter : callback.filter
+      end
     end
     alias before_actions before_actions
   end
@@ -30,6 +32,19 @@ class SpecificMocksController < MocksController
   filter_access_to %i[action_group_action_1 action_group_action_2]
   define_action_methods :test_action, :test_action_2, :show, :edit, :create,
                         :edit_2, :new, :unprotected_action, :action_group_action_1, :action_group_action_2
+end
+
+class CachedPermissionChecksController < MocksController
+  cache_permission_checks
+
+  def cached_check
+    object = MockDataObject.new(test_attr: 1)
+    first = permitted_to?(:test, object)
+    object.instance_variable_set(:@test_attr, 2)
+    second = permitted_to?(:test, object)
+
+    render plain: [first, second, Authorization.permission_cache_enabled?].join(',')
+  end
 end
 
 class BasicControllerTest < ActionController::TestCase
@@ -79,6 +94,28 @@ class BasicControllerTest < ActionController::TestCase
 
     request!(MockUser.new(:test_role), 'show', reader)
     assert @controller.authorized?
+  end
+
+  def test_cache_permission_checks_wraps_controller_request
+    @controller = CachedPermissionChecksController.new
+    reader = Authorization::Reader::DSLReader.new
+    reader.parse %(
+      authorization do
+        role :test_role do
+          has_permission_on :mocks, :to => :test do
+            if_attribute :test_attr => is { user.test_attr }
+          end
+        end
+      end
+    )
+    @controller.current_user = MockUser.new(:test_role, test_attr: 1)
+    @controller.authorization_engine = Authorization::Engine.new(reader)
+
+    get :cached_check
+
+    assert_equal 'true,true,true', response.body
+    assert !Authorization.permission_cache_enabled?
+    assert_nil Authorization.permission_cache
   end
 
   def test_filter_access_multi_actions

@@ -21,7 +21,9 @@ Plugin features
   * Authorize CRUD (Create, Read, Update, Delete) activities
   * Query rewriting to automatically only fetch authorized records
 * DSL for specifying Authorization rules in an authorization configuration
-* Support for Rails 4.1-2
+* Support for modern Rails versions, including Rails 8 compatibility work in
+  this fork, while preserving backwards compatibility on a best-effort basis
+* Performance improvements for larger rule sets and repeated permission checks
 
 
 Requirements
@@ -31,6 +33,47 @@ Requirements
 * User objects need to respond to a method :role_symbols that returns an
   array of role symbols
 See below for installation instructions.
+
+
+== Fork Maintenance and Performance Improvements
+
+This fork keeps Declarative Authorization working on newer Rails versions,
+including Rails 8 compatibility work, and also includes performance
+improvements for applications with larger authorization rule sets or repeated
+permission checks in controllers and views.
+
+The engine now avoids repeated work in several common paths:
+
+* authorization rules are indexed by context, role, and privilege
+* flattened role and privilege hierarchies are cached per engine
+* unconditional matching rules can return before allocating an attribute
+  validator
+* repeated value blocks in one +if_attribute+ check are evaluated once per
+  authorization check
+* repeated nested +if_permitted_to+ checks are cached for the lifetime of one
+  attribute validator
+* +permit?+ can use an opt-in request-local permission result cache
+
+The request-local cache is thread-local and block-scoped.  It is deliberately
+not a persistent cache store.  It does not use Redis, Memcached, or
++Rails.cache+, and it does not cache +permit!+ exception behavior.
+
+To enable request-local permission caching around a block:
+
+    Authorization.with_permission_cache do
+      authorization_engine.permit?(:show, :object => record, :user => current_user)
+    end
+
+For controllers with repeated view/helper permission checks, opt in with:
+
+    class ApplicationController < ActionController::Base
+      cache_permission_checks
+    end
+
+If a request mutates permission-relevant state and then checks permissions
+again, clear the request-local cache:
+
+    Authorization.clear_cache!
 
 
 There is a decl_auth screencast by Ryan Bates, nicely introducing the main concepts:
@@ -614,4 +657,3 @@ TJ Singleton, Mike Vincent, Joel Westerberg
 
 Copyright (c) 2008 Steffen Bartsch, TZI, Universität Bremen, Germany
 released under the MIT license
-

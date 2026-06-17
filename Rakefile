@@ -1,6 +1,7 @@
 require 'rake'
 require 'rake/testtask'
 require 'rdoc/task'
+require 'rbconfig'
 
 desc 'Default: run unit tests against all versions.'
 task default: 'bundles:test'
@@ -28,6 +29,16 @@ Rake::TestTask.new(:test) do |t|
   t.libs << 'lib' << 'test'
   t.pattern = 'test/**/*_test.rb'
   t.verbose = true
+end
+
+namespace :test do
+  desc 'Run opt-in authorization performance tests.'
+  task :performance do
+    sh({ 'RUN_PERFORMANCE_TESTS' => '1' },
+       RbConfig.ruby,
+       '-Ilib:test',
+       *Dir['test/performance/**/*_test.rb'])
+  end
 end
 
 desc 'Generate documentation for the authorization plugin.'
